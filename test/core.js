@@ -175,7 +175,9 @@ test('blind-peer sets storage defaults for corestore', async (t) => {
 
 test('blind-peer can set the blob garbage collection force threshold', async (t) => {
   const dir = await tmpDir(t)
-  const blindPeer = new BlindPeer(dir, { storageOpts: { blobGarbageCollectionForceThreshold: 0.6 } })
+  const blindPeer = new BlindPeer(dir, {
+    storageOpts: { blobGarbageCollectionForceThreshold: 0.6 }
+  })
   t.teardown(() => blindPeer.close())
   await blindPeer.ready()
 
