@@ -1,6 +1,7 @@
 const Corestore = require('corestore')
 const Hypercore = require('hypercore')
 const RocksDB = require('rocksdb-native')
+const CorestoreStorage = require('hypercore-storage')
 const ReadyResource = require('ready-resource')
 const Hyperswarm = require('hyperswarm')
 const ProtomuxRPC = require('protomux-rpc')
@@ -243,6 +244,7 @@ class BlindPeer extends ReadyResource {
       adminRouter = null,
       activeCorestore = false,
       treeCache,
+      storageOpts = {},
       notificationTimeout = 30_000,
       // temp, no semver guarantees
       notificationErrorSnapshotDelay = 30_000,
@@ -256,7 +258,14 @@ class BlindPeer extends ReadyResource {
     this.rocks = typeof rocks === 'string' ? new RocksDB(rocks) : rocks
     this.store =
       store ||
-      new Corestore(this.rocks, { active: activeCorestore, treeCache, alwaysLatestBlock: true })
+      new Corestore(
+        new CorestoreStorage(this.rocks, {
+          treeCache,
+          blobGarbageCollectionForceThreshold: 0.5,
+          ...storageOpts
+        }),
+        { active: activeCorestore, alwaysLatestBlock: true }
+      )
     this.swarm = swarm || null
     const ipBanNs = this.store.namespace('ip-ban-lists')
     this.ipBanLists = ipBanListKeys.map((key) => new IpBanList(ipBanNs, { key }))

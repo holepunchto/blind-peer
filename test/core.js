@@ -161,6 +161,47 @@ test('blind-peer can set treeCache options for corestore', async (t) => {
   t.is(blindPeer.notificationErrorSnapshotDelay, 30_000, 'got snapshot delay default')
 })
 
+test('blind-peer sets storage defaults for corestore', async (t) => {
+  const dir = await tmpDir(t)
+  const blindPeer = new BlindPeer(dir)
+  t.teardown(() => blindPeer.close())
+  await blindPeer.ready()
+
+  // There's no public API for getting the options. This is the least ugly hack
+  const options = blindPeer.store.storage.db._columnFamily._options
+
+  t.is(options.blobGarbageCollectionForceThreshold, 0.5)
+})
+
+test('blind-peer can set the blob garbage collection force threshold', async (t) => {
+  const dir = await tmpDir(t)
+  const blindPeer = new BlindPeer(dir, { storageOpts: { blobGarbageCollectionForceThreshold: 0.6 } })
+  t.teardown(() => blindPeer.close())
+  await blindPeer.ready()
+
+  // There's no public API for getting the options. This is the least ugly hack
+  const options = blindPeer.store.storage.db._columnFamily._options
+
+  t.is(options.blobGarbageCollectionForceThreshold, 0.6)
+})
+
+test('blind-peer passes storageOpts to the corestore storage', async (t) => {
+  const dir = await tmpDir(t)
+  const blindPeer = new BlindPeer(dir, {
+    storageOpts: {
+      blobGarbageCollectionAgeCutOff: 0.3,
+      blobFileSize: 1024
+    }
+  })
+  t.teardown(() => blindPeer.close())
+  await blindPeer.ready()
+
+  const options = blindPeer.store.storage.db._columnFamily._options
+  t.is(options.blobGarbageCollectionAgeCutOff, 0.3, 'age cutoff')
+  t.is(options.blobFileSize, 1024, 'blob file size')
+  t.is(options.blobGarbageCollectionForceThreshold, 0.5, 'default force threshold still')
+})
+
 test('other clients help upload a core even if they did not add it', async (t) => {
   const { bootstrap } = await getTestnet(t)
 
