@@ -128,7 +128,7 @@ test('client adds views if autobee was initially empty (no views)', async (t) =>
   t.alike(addedKeys.sort(), expectedKeys.sort(), 'correct cores were added')
 })
 
-for (let  i = 0; i < 100; i++) {
+for (let i = 0; i < 100; i++) {
   test.solo('client coalesces bumps before and after becoming trusted', async (t) => {
     const { bootstrap } = await getTestnet(t)
     const { blindPeer } = await initBlindPeer(t, bootstrap)
@@ -177,7 +177,7 @@ for (let  i = 0; i < 100; i++) {
     function countCoresCalls() {
       const calls = { normal: 0, recursive: 0 }
       const cores = bee.cores.bind(bee)
-      bee.cores = async(opts = {}) => {
+      bee.cores = async (opts = {}) => {
         calls[opts.recursive ? 'recursive' : 'normal']++
         await new Promise((resolve) => setTimeout(resolve, 100)) // keep call in flight so bumps coalesce
         return cores(opts)
