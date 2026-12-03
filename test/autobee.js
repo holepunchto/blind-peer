@@ -176,8 +176,9 @@ test('client coalesces bumps before and after becoming trusted', async (t) => {
   function countCoresCalls() {
     const calls = { normal: 0, recursive: 0 }
     const cores = bee.cores.bind(bee)
-    bee.cores = (opts = {}) => {
+    bee.cores = async (opts = {}) => {
       calls[opts.recursive ? 'recursive' : 'normal']++
+      await new Promise((resolve) => setTimeout(resolve, 100)) // keep call in flight so bumps coalesce
       return cores(opts)
     }
     return calls
