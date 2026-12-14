@@ -525,3 +525,85 @@ test('wakeup metrics', async (t) => {
     '1 addCores wakeup added'
   )
 })
+
+test('bytes received metrics are tracked by core priority', async (t) => {
+  const { bootstrap } = await getTestnet(t)
+  const { blindPeer } = await initBlindPeer(t, bootstrap)
+  blindPeer.registerMetrics(promClient)
+  t.teardown(() => {
+    promClient.register.clear()
+  })
+
+  const { swarm, store } = await setupCoreHolder(t, bootstrap)
+  const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
+
+  const core0 = store.get({ name: 'prio-0-core' })
+  await core0.append(['a', 'bb', 'ccc'])
+  const core1 = store.get({ name: 'prio-1-core' })
+  await core1.append(['dddd', 'eeeee'])
+
+  client.addCoreBackground(core0, { priority: 0 })
+  client.addCoreBackground(core1, { priority: 1 })
+  await waitForCoresDownloaded(blindPeer, [core0, core1])
+
+  const metrics = await promClient.register.metrics()
+  t.ok(
+    metrics.includes(`blind_peer_bytes_received{priority="0"} ${core0.byteLength}`),
+    'priority 0 bytes'
+  )
+  t.ok(
+    metrics.includes(`blind_peer_bytes_received{priority="1"} ${core1.byteLength}`),
+    'priority 1 bytes'
+  )
+  t.ok(metrics.includes('blind_peer_bytes_received{priority="2"} 0'), 'no priority 2 bytes')
+  t.ok(metrics.includes('blind_peer_bytes_received{priority="unknown"} 0'), 'no unknown bytes')
+
+  const { bytesReceived } = blindPeer.stats
+  t.alike(
+    bytesReceived,
+    { prio0: core0.byteLength, prio1: core1.byteLength, prio2: 0, unknown: 0 },
+    'stats object matches'
+  )
+
+  const totalReceived = bytesReceived.prio0 + bytesReceived.prio1
+  await assertUntilIs(
+    t,
+    () => blindPeer.digest.bytesAllocated,
+    totalReceived,
+    'total bytes received equals bytes allocated'
+  )
+})
+
+test('bytes transmitted metrics are tracked by core priority', async (t) => {
+  const { bootstrap } = await getTestnet(t)
+  const { blindPeer } = await initBlindPeer(t, bootstrap)
+  blindPeer.registerMetrics(promClient)
+  t.teardown(() => {
+    promClient.register.clear()
+  })
+
+  const { swarm, store } = await setupCoreHolder(t, bootstrap)
+  const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
+
+  const core = store.get({ name: 'prio-1-core' })
+  await core.append(['dddd', 'eeeee', 'ffffff'])
+  client.addCoreBackground(core, { priority: 1 })
+  await waitForCoresDownloaded(blindPeer, [core])
+
+  const { swarm: readerSwarm, store: readerStore } = await setupPeer(t, bootstrap)
+  const readerCore = readerStore.get({ key: core.key })
+  await readerCore.ready()
+  readerSwarm.joinPeer(blindPeer.publicKey, { dht: readerSwarm.dht })
+  await readerCore.download({ start: 0, end: core.length }).done()
+
+  const metrics = await promClient.register.metrics()
+  t.ok(
+    metrics.includes(`blind_peer_bytes_transmitted{priority="1"} ${core.byteLength}`),
+    'priority 1 bytes transmitted to the reader'
+  )
+  t.alike(
+    blindPeer.stats.bytesTransmitted,
+    { prio0: 0, prio1: core.byteLength, prio2: 0, unknown: 0 },
+    'stats object matches'
+  )
+})
