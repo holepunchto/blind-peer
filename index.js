@@ -53,9 +53,13 @@ class CoreTracker {
 
     const onupdate = this._onupdate.bind(this)
     const onactive = this._onactive.bind(this)
+    const onupload = this._onupload.bind(this)
+    const ondownload = this._ondownload.bind(this)
 
     this.core.on('upload', onactive)
+    this.core.on('upload', onupload)
     this.core.on('download', onactive)
+    this.core.on('download', ondownload)
     this.core.on('truncate', onupdate)
     this.core.on('append', onupdate)
   }
@@ -82,6 +86,14 @@ class CoreTracker {
     }
 
     this.blindPeer.emit('core-activity', this.core, this.record)
+  }
+
+  _ondownload(_, byteLength) {
+    this.blindPeer.statsTracker.addBytesReceived(byteLength, this.record?.priority)
+  }
+
+  _onupload(_, byteLength) {
+    this.blindPeer.statsTracker.addBytesTransmitted(byteLength, this.record?.priority)
   }
 
   gc() {
