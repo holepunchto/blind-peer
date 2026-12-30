@@ -949,6 +949,13 @@ class BlindPeer extends ReadyResource {
           } finally {
             await core.close()
           }
+        } else if (
+          (entry.needsActivation || entry.ownLength === 0) &&
+          !(await this.db.getCoreRecord(entry.key))
+        ) {
+          // opened before it was added, eg as a referrer
+          entry.needsActivation = true
+          recordsToAdd.push(entry)
         }
 
         // special case: reset block/byte metadata to force a full core re-download

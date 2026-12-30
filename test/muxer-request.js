@@ -130,3 +130,23 @@ test('core in corestore but missing from db is re-added after UNKNOWN_CORE', asy
   t.is(blindPeer.unknownCores.size, 0, 'removed from the set')
   t.is(blindPeer.stats.unknownCoresReAdded, 1, 'counter incremented')
 })
+
+test('cores that were opened before they were added get a record', async (t) => {
+  const { bootstrap } = await getTestnet(t)
+  const { blindPeer } = await initBlindPeer(t, bootstrap)
+  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
+  const empty = store.get({ name: 'empty' })
+  await empty.ready()
+  const cores = [core, empty]
+
+  // like a referrer, so the blind peer gets the head on connect
+  for (const { key } of cores) await blindPeer.store.get({ key }).ready()
+  const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey)
+  await waitUntilStoredOn(t, [blindPeer], core, 1)
+
+  const res = await muxer.requestAddCores({ cores })
+  for (const { key, activated } of res.cores) {
+    t.ok(await blindPeer.db.getCoreRecord(key), 'got a record')
+    t.ok(activated, 'activated')
+  }
+})
