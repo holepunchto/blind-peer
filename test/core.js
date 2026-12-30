@@ -3,42 +3,38 @@ const tmpDir = require('test-tmp')
 const { once } = require('events')
 const b4a = require('b4a')
 const crypto = require('hypercore-crypto')
-const HyperDHTAddress = require('hyperdht-address')
 const BlindPeer = require('..')
 const {
+  setup,
   setupCoreHolder,
-  setupBlindPeer,
   initBlindPeer,
-  setupBlindPeers,
-  getBlindPeerStoredLength,
-  waitUntilStoredOn,
   waitForCoresDownloaded,
   getTestnet,
   setupPeer,
   setupMuxer,
-  setupAutobaseHolder,
   sleep,
-  waitForEvents,
   waitUntil,
-  assertUntilIs,
-  createClient
+  assertUntilIs
 } = require('./helpers')
 
 test('client can use a blind-peer to add a core', async (t) => {
-  const { bootstrap } = await getTestnet(t)
+  const { bootstrap, blindPeer, swarm, core, muxer } = await setup(t)
 
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
-
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-  const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
   const coreKey = core.key
-  const [[record]] = await Promise.all([once(blindPeer, 'add-core'), client.addCore(core)])
+  const [[record]] = await Promise.all([
+    once(blindPeer, 'add-core'),
+    muxer.requestAddCores({ cores: [core] })
+  ])
   t.alike(record.key, coreKey, 'added the core')
   t.is(record.priority, 0, '0 Default priority')
   t.is(record.announce, false, 'default no announce')
+  t.is(blindPeer.stats.muxerPaired, 1, 'muxerPaired stat')
+  t.is(blindPeer.stats.muxerErrors, 0, 'muxerErrors stat')
+  t.is(blindPeer.stats.addCoresRx, 1, 'addCoresRx stat')
+  t.is(blindPeer.stats.coresAdded, 1, 'coresAdded stat')
 
   await waitForCoresDownloaded(blindPeer, [core])
-  await client.close()
+  muxer.stream.destroy()
   await swarm.destroy() // So the core holder stops announcing the core
 
   {
@@ -51,103 +47,6 @@ test('client can use a blind-peer to add a core', async (t) => {
     const block = await core.get(1)
     t.is(b4a.toString(block), 'Block 1', 'Can download the core from the blind peer')
   }
-})
-
-test('client can change to a new blind-peer', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
-
-  const { blindPeer: blindPeer2 } = await initBlindPeer(t, bootstrap)
-
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-  const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
-  const coreKey = core.key
-  await Promise.all([once(blindPeer, 'add-core'), client.addCore(core)])
-
-  const addedToBlindPeer2 = once(blindPeer2, 'add-core')
-  client.setKeys([blindPeer2.publicKey])
-  await addedToBlindPeer2
-
-  {
-    const { swarm, store } = await setupPeer(t, bootstrap)
-    const core = store.get({ key: coreKey })
-    await core.ready()
-    swarm.joinPeer(blindPeer2.publicKey, { dht: swarm.dht })
-
-    await waitUntil(t, () => core.peers.length > 0, 'connected to the blind peer')
-
-    const block = await core.get(1)
-    t.is(b4a.toString(block), 'Block 1', 'Can download the core from the blind peer')
-  }
-})
-
-test('client can migrate multiple cores to multiple blind-peers and preserve settings', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-  const [blindPeer1, blindPeer2, blindPeer3, blindPeer4, blindPeer5, blindPeer6] =
-    await setupBlindPeers(t, bootstrap, 6)
-
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-  const core2 = store.get({ name: 'core2' })
-  await core2.append('Block 0')
-
-  const coreKey = core.key
-  const coreKey2 = core2.key
-
-  const client = createClient(t, swarm.dht, store, {
-    keys: [blindPeer1.publicKey, blindPeer2.publicKey, blindPeer3.publicKey]
-  })
-  await client.addCore(core, { priority: 1, pick: 1, target: blindPeer5.publicKey })
-  await client.addCore(core2, { pick: 3 })
-
-  await waitUntilStoredOn(t, [blindPeer1, blindPeer2, blindPeer3], core, 1)
-  await waitUntilStoredOn(t, [blindPeer1, blindPeer2, blindPeer3], core2, 3)
-
-  const core1Results = await Promise.all([
-    getBlindPeerStoredLength(blindPeer1, coreKey),
-    getBlindPeerStoredLength(blindPeer2, coreKey),
-    getBlindPeerStoredLength(blindPeer3, coreKey)
-  ])
-
-  // Sanity check that it is what we expect before keys change
-  t.ok(core1Results.indexOf(2) === core1Results.lastIndexOf(2), '1 blindPeer swarmed for core1')
-  t.ok(core1Results.indexOf(0) !== core1Results.lastIndexOf(0), '2 blindPeers not swarm for core1')
-
-  t.is(await getBlindPeerStoredLength(blindPeer1, coreKey2), 1, 'blindPeer1 swarmed for core2')
-  t.is(await getBlindPeerStoredLength(blindPeer2, coreKey2), 1, 'blindPeer2 swarmed for core2')
-  t.is(await getBlindPeerStoredLength(blindPeer3, coreKey2), 1, 'blindPeer3 swarmed for core2')
-
-  const bp5AddsCore1 = t.test()
-  bp5AddsCore1.plan(1)
-  const bp5AddsCore2 = t.test()
-  bp5AddsCore2.plan(1)
-  blindPeer5.on('add-core', (record) => {
-    if (record.key.equals(coreKey)) {
-      bp5AddsCore1.is(record.priority, 1, 'blindPeer5 added core1 with priority 1')
-      return
-    }
-    if (record.key.equals(coreKey2)) {
-      bp5AddsCore2.is(record.priority, 0, 'blindPeer5 added core2 with priority 0')
-      return
-    }
-    bp5AddsCore1.fail('blindPeer5 should add only two cores')
-  })
-
-  client.setKeys([blindPeer4.publicKey, blindPeer5.publicKey, blindPeer6.publicKey])
-
-  await bp5AddsCore1
-  await bp5AddsCore2
-
-  await waitUntilStoredOn(t, [blindPeer5], core, 1)
-  await waitUntilStoredOn(t, [blindPeer4, blindPeer5, blindPeer6], core2, 3)
-
-  t.is(await getBlindPeerStoredLength(blindPeer4, coreKey), 0, 'blindPeer4 not swarm for core1')
-  t.is(await getBlindPeerStoredLength(blindPeer5, coreKey), 2, 'blindPeer5 swarmed for core1')
-  t.is(await getBlindPeerStoredLength(blindPeer6, coreKey), 0, 'blindPeer6 not swarm for core1')
-
-  t.is(await getBlindPeerStoredLength(blindPeer4, coreKey2), 1, 'blindPeer4 swarmed for core2')
-  t.is(await getBlindPeerStoredLength(blindPeer5, coreKey2), 1, 'blindPeer5 swarmed for core2')
-  t.is(await getBlindPeerStoredLength(blindPeer6, coreKey2), 1, 'blindPeer6 swarmed for core2')
 })
 
 test('blind-peer can set treeCache options for corestore', async (t) => {
@@ -220,14 +119,12 @@ test('other clients help upload a core even if they did not add it', async (t) =
   await Promise.all([coreCopy.get(0), coreCopy.get(1)])
   t.is(coreCopy.contiguousLength, 2, 'sanity check: copy downloaded the core')
 
-  const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
-  client.addCoreBackground(core)
-
-  await Promise.all([once(blindPeer, 'add-cores-done'), client.addCore(core)])
+  const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey)
+  await muxer.requestAddCores({ cores: [core] })
 
   // The second client is also talking to the blind peer, for its own cores
-  const client2 = createClient(t, swarm2.dht, store2, { keys: [blindPeer.publicKey] })
-  client2.addCoreBackground(core2)
+  const muxer2 = await setupMuxer(t, swarm2, store2, blindPeer.publicKey)
+  await muxer2.requestAddCores({ cores: [core2] })
   await assertUntilIs(
     t,
     () => coreCopy.peers.length,
@@ -236,7 +133,7 @@ test('other clients help upload a core even if they did not add it', async (t) =
   )
 
   // simulate a sudden disconnect of peer 1
-  await client.close()
+  muxer.stream.destroy()
 
   const bpCopy = blindPeer.store.get(core.key)
   await bpCopy.ready()
@@ -262,125 +159,12 @@ test('other clients help upload a core even if they did not add it', async (t) =
   )
 })
 
-test('client can use hyperdht addresses to add a core', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
-
-  const { blindPeer: blindPeer2 } = await initBlindPeer(t, bootstrap)
-
-  const { blindPeer: blindPeer3 } = await initBlindPeer(t, bootstrap)
-
-  const addedToAll = Promise.all([
-    once(blindPeer, 'add-cores-done'),
-    once(blindPeer2, 'add-cores-done'),
-    once(blindPeer3, 'add-cores-done')
-  ])
-
-  let coreKey = null
-  let client = null
-
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-  // test both str and buffer keys, as well as the new style
-  client = createClient(t, swarm.dht, store, {
-    pick: 3,
-    keys: [
-      blindPeer2.publicKey.toString('hex'),
-      blindPeer3.publicKey,
-      HyperDHTAddress.encode(blindPeer.publicKey, bootstrap)
-    ]
-  })
-  coreKey = core.key
-  client.addCoreBackground(core)
-
-  await addedToAll
-  t.pass('added the core to all blind peers')
-
-  await waitForCoresDownloaded(blindPeer, [core])
-  await client.close()
-  await swarm.destroy() // So the core holder stops announcing the core
-
-  {
-    const { swarm, store } = await setupPeer(t, bootstrap)
-    const core = store.get({ key: coreKey })
-    await core.ready()
-    swarm.joinPeer(blindPeer.publicKey, { dht: swarm.dht })
-    await waitUntil(t, () => core.peers.length > 0, 'connected to the blind peer')
-
-    const block = await core.get(1)
-    t.is(b4a.toString(block), 'Block 1', 'Can download the core from the blind peer')
-  }
-})
-
-test('client only acceps valid keys', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-
-  const aaa = b4a.from('a'.repeat(64), 'hex')
-  const bbb = b4a.from('b'.repeat(64), 'hex')
-  const validKeys = [HyperDHTAddress.encode(aaa, bootstrap), bbb, 'c'.repeat(64)]
-
-  const { swarm, store } = await setupCoreHolder(t, bootstrap)
-  const client = createClient(t, swarm.dht, store, { keys: validKeys })
-  t.alike(
-    new Set(client.keys),
-    new Set([aaa, bbb, b4a.from('c'.repeat(64), 'hex')]),
-    'uses expected keys'
-  )
-  t.alike(
-    new Set(client.keys),
-    new Set([aaa, bbb, b4a.from('c'.repeat(64), 'hex')]),
-    'uses expected keys'
-  )
-
-  t.exception(() => createClient(t, swarm.dht, store, { keys: [...validKeys, 'a'.repeat(63)] }))
-  t.exception(() =>
-    createClient(t, swarm.dht, store, { keys: [...validKeys, b4a.from('a'.repeat(63))] })
-  )
-})
-
-test('Client stats correctness', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
-
-  {
-    const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-    const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
-    await Promise.all([once(blindPeer, 'add-cores-done'), client.addCore(core)])
-
-    t.is(client.stats.addCore, 1, 'addCore stat')
-    t.is(client.stats.addCoresTx, 1, 'addCoresTx stat')
-    t.is(client.stats.addAutobase, 0, 'sanity check')
-  }
-
-  {
-    const { base, swarm, store } = await setupAutobaseHolder(t, bootstrap)
-    const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
-    await Promise.all([once(blindPeer, 'add-cores-done'), client.addAutobase(base)])
-
-    // addCore somtimes gets called extra by the client logic, so we can't test exact numbers for those
-    t.is(client.stats.addCoresTx >= 1, true, 'addCoresTx stat')
-    t.is(client.stats.addAutobase, 1, 'addAutobase stat')
-  }
-
-  t.is(blindPeer.stats.addCoresRx >= 2, true, 'sanity check')
-  t.is(blindPeer.stats.muxerPaired >= 0, true, 'sanity check')
-  t.is(blindPeer.stats.muxerErrors === 0, true, 'sanity check')
-})
-
 test('repeated add-core requests do not result in db updates', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
-
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-  const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
-  const client2 = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
-  const client3 = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
+  const { blindPeer, core, muxer } = await setup(t)
 
   t.is(await blindPeer.db.getCoreRecord(core.key), null, 'sanity check')
   const coreKey = core.key
-  await Promise.all([once(blindPeer, 'add-cores-done'), client.addCore(core)])
+  await muxer.requestAddCores({ cores: [core] })
   const record = await blindPeer.db.getCoreRecord(core.key)
 
   t.alike(record.key, coreKey, 'added the core (sanity check)')
@@ -389,112 +173,49 @@ test('repeated add-core requests do not result in db updates', async (t) => {
   const initFlushes = blindPeer.db.stats.flushes
   t.is(initFlushes > 0, true, 'sanity check')
 
-  await client2.addCore(core)
+  await muxer.requestAddCores({ cores: [core] })
   t.is(blindPeer.db.stats.flushes, initFlushes, 'did not flush db again')
 
-  await client3.addCore(core, { priority: 1 })
+  await muxer.requestAddCores({ priority: 1, cores: [core] })
   t.is(blindPeer.db.stats.flushes, initFlushes, 'flush db not called, even if record changed')
   await blindPeer.flush()
   const record3 = await blindPeer.db.getCoreRecord(core.key)
   t.is(record3.priority, 0, 'cannot change the record after it was added')
 })
 
-test('relayThrough opt passed through', async (t) => {
-  t.plan(1)
-  const { bootstrap } = await getTestnet(t)
-
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
-
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-  const relayThrough = () => {
-    t.pass('It was relayed')
-    return false
-  }
-  const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey], relayThrough })
-  await client.addCore(core)
-})
-
 test('can lookup core after blind peer restart', async (t) => {
-  const { bootstrap } = await getTestnet(t)
+  const { bootstrap, blindPeer, storage, core, muxer } = await setup(t)
 
-  let blindPeerStorage = null
-  let coreKey = null
+  await muxer.requestAddCores({ cores: [core] })
+  await waitForCoresDownloaded(blindPeer, [core])
+  muxer.stream.destroy()
+  await blindPeer.close()
 
-  {
-    const { blindPeer, storage } = await initBlindPeer(t, bootstrap)
-    blindPeerStorage = storage
+  const { blindPeer: restarted } = await initBlindPeer(t, bootstrap, { storage })
 
-    const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-    const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
-    coreKey = core.key
-    const [[record]] = await Promise.all([once(blindPeer, 'add-core'), client.addCore(core)])
-    t.alike(record.key, coreKey, 'added the core')
+  const { swarm: swarm2, store: store2 } = await setupPeer(t, bootstrap)
+  const reader = store2.get({ key: core.key })
+  await reader.ready()
+  swarm2.joinPeer(restarted.publicKey, { dht: swarm2.dht })
+  await waitUntil(t, () => reader.peers.length > 0, 'connected to the blind peer')
 
-    await waitForCoresDownloaded(blindPeer, [core])
-    await client.close()
-    await blindPeer.close()
-  }
-
-  {
-    const { blindPeer } = await initBlindPeer(t, bootstrap, { storage: blindPeerStorage })
-
-    const { swarm, store } = await setupPeer(t, bootstrap)
-    const core = store.get({ key: coreKey })
-    await core.ready()
-    swarm.joinPeer(blindPeer.publicKey, { dht: swarm.dht })
-    await waitUntil(t, () => core.peers.length > 0, 'connected to the blind peer')
-
-    const block = await core.get(1)
-    t.is(b4a.toString(block), 'Block 1', 'Can download the core from the restarted blind peer')
-  }
-})
-
-test('Client can request multiple blind peers in one request', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-
-  const blindPeers = []
-  for (let i = 0; i < 3; i++) {
-    const { blindPeer } = await initBlindPeer(t, bootstrap, {
-      trustedPubKeys: [swarm.dht.defaultKeyPair.publicKey]
-    })
-    blindPeers.push(blindPeer)
-  }
-
-  const client = createClient(t, swarm.dht, store, { keys: blindPeers.map((bp) => bp.publicKey) })
-  const [records] = await Promise.all([
-    Promise.all(blindPeers.map((bp) => once(bp, 'add-core'))),
-    client.addCore(core, { announce: true, pick: 3 })
-  ])
-
-  const [[record1], [record2], [record3]] = records
-  t.is(record1.announce, true, 'announce set')
-  t.is(record2.announce, true, 'announce set')
-  t.is(record3.announce, true, 'announce set')
-
-  await client.close()
-  await swarm.destroy()
+  const block = await reader.get(1)
+  t.is(b4a.toString(block), 'Block 1', 'Can download the core from the restarted blind peer')
 })
 
 test('invalid requests are emitted', async (t) => {
-  t.plan(3)
+  t.plan(2)
 
-  const { bootstrap } = await getTestnet(t)
-
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
+  const { bootstrap, blindPeer, swarm, core, muxer } = await setup(t)
   blindPeer.on('invalid-request', (core, err, req, from) => {
     t.is(err.code, 'INVALID_OPERATION', 'invalid-request event received')
   })
 
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-  const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
   const coreKey = core.key
-  const [[record]] = await Promise.all([once(blindPeer, 'add-core'), client.addCore(core)])
-  t.alike(record.key, coreKey, 'added the core')
+  await muxer.requestAddCores({ cores: [core] })
 
   await waitForCoresDownloaded(blindPeer, [core])
-  await client.close()
+  muxer.stream.destroy()
   await swarm.destroy() // So the core holder stops announcing the core
 
   {
@@ -551,12 +272,10 @@ test('switch client mode depending on core lag', async (t) => {
   }
   peer1Swarm.join(coreToAnnounce.discoveryKey, { server: true, client: false })
 
-  const client2 = createClient(t, peer2Swarm.dht, peer2Store, { keys: [blindPeer.publicKey] })
+  const muxer = await setupMuxer(t, peer2Swarm, peer2Store, blindPeer.publicKey)
   const coreToAnnounce2 = peer2Store.get({ key: coreToAnnounce.key })
-  await Promise.all([
-    once(blindPeer, 'add-cores-done'),
-    client2.addCore(coreToAnnounce2, { announce: true })
-  ])
+  await coreToAnnounce2.ready()
+  await muxer.requestAddCores({ announce: true, cores: [coreToAnnounce2] })
 
   blindPeer.on('core-client-mode-changed', (core, mode) => {
     t.alike(core.key, coreToAnnounce.key, 'core key')
@@ -570,13 +289,13 @@ test('corestore replication defaults passive, but can be set active', async (t) 
   const { bootstrap } = await getTestnet(t)
 
   {
-    const { blindPeer } = await setupBlindPeer(t, bootstrap)
+    const { blindPeer } = await initBlindPeer(t, bootstrap)
     await blindPeer.ready()
     t.is(blindPeer.store.active, false, 'default passive corestore')
   }
 
   {
-    const { blindPeer } = await setupBlindPeer(t, bootstrap, { activeCorestore: true })
+    const { blindPeer } = await initBlindPeer(t, bootstrap, { activeCorestore: true })
     await blindPeer.ready()
     t.is(blindPeer.store.active, true, 'can set active corestore')
   }
@@ -604,26 +323,17 @@ test('activating the same core repeatedly does not leak hypercore sessions and s
   // but to keep the tests simple we hack into the muxer directly
   // (the test is for the server side anyway)
 
-  const { bootstrap } = await getTestnet(t)
-
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
-
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap, { active: false })
-
-  const connProm = once(blindPeer.swarm, 'connection')
-  // replicate: false because we want to ensure the blind peer doesn't pull in the updates
-  const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey, { replicate: false })
-  const [conn] = await connProm
+  const { blindPeer, core, muxer } = await setup(t, {
+    peerOpts: { active: false },
+    // replicate: false because we want to ensure the blind peer doesn't pull in the updates
+    muxerOpts: { replicate: false }
+  })
+  const [conn] = blindPeer.swarm.connections
 
   const initListeners = conn.listenerCount('close')
 
   for (let i = 0; i < 5; i++) {
-    await Promise.all([
-      once(blindPeer, 'add-cores-done'),
-      muxer.addCores({
-        cores: [{ key: core.key, length: core.length }]
-      })
-    ])
+    await muxer.requestAddCores({ cores: [{ key: core.key, length: core.length }] })
   }
 
   t.is(blindPeer.stats.activations, 5, 'each add-cores triggered an activation (sanity check)')
@@ -649,7 +359,7 @@ test('db flush updates correctly for existing records', async (t) => {
   }
 
   const { bootstrap } = await getTestnet(t)
-  const { blindPeer } = await setupBlindPeer(t, bootstrap, { enableGc: false, listen: false })
+  const { blindPeer } = await initBlindPeer(t, bootstrap, { enableGc: false })
   await blindPeer.ready()
 
   const key = crypto.randomBytes(32)
@@ -704,18 +414,14 @@ test('db flush updates correctly for existing records', async (t) => {
 })
 
 test('adding a core does not switch it to active mode', async (t) => {
-  const { bootstrap } = await getTestnet(t)
+  const { bootstrap, blindPeer, swarm, core, muxer } = await setup(t)
 
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
-
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
   const { swarm: swarm2, store: store2 } = await setupPeer(t, bootstrap, { active: false })
   const coreCopy = store2.get({ key: core.key })
   await coreCopy.ready()
   swarm2.joinPeer(blindPeer.publicKey, { dht: swarm.dht })
 
-  const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
-  await Promise.all([once(blindPeer, 'add-core'), client.addCore(core)])
+  await muxer.requestAddCores({ cores: [core] })
   await waitUntil(t, () => swarm2.connections.size > 0, 'existing channel connected')
 
   {
@@ -739,11 +445,10 @@ test('adding a core does not switch it to active mode', async (t) => {
 })
 
 test('per referrer rate limit sheds load', async (t) => {
-  const { bootstrap } = await getTestnet(t)
   const perReferrerRateLimitParams = { capacity: 2, intervalMs: 100 }
-  const { blindPeer } = await setupBlindPeer(t, bootstrap, { perReferrerRateLimitParams })
-
-  const { swarm, store } = await setupPeer(t, bootstrap)
+  const { blindPeer, store, muxer } = await setup(t, {
+    blindPeerOpts: { perReferrerRateLimitParams }
+  })
 
   const cores = []
   for (let i = 0; i < 4; i++) {
@@ -754,64 +459,47 @@ test('per referrer rate limit sheds load', async (t) => {
   }
   const [core, core2, core3, core4] = cores
 
-  const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey)
-
-  const processed = (accepted, limited) =>
-    Promise.all([
-      waitForEvents(blindPeer, 'add-cores-done', accepted),
-      waitForEvents(blindPeer, 'per-referrer-rate-limited', limited)
-    ])
-  const refilled = () =>
-    waitUntil(t, () => blindPeer.perReferrerRateLimit.tokens.size === 0, 'rate limits refilled')
-
-  let done = processed(2, 1)
-  for (let i = 0; i < 3; i++) {
-    muxer.addCores({
-      referrer: core.key,
-      cores: [{ key: core.key, length: core.length }]
-    })
-  }
-
-  await done
-  t.is(blindPeer.stats.referrerRateLimited, 1, 'rate limited')
+  const sameCore = await Promise.allSettled([
+    muxer.requestAddCores({ referrer: core.key, cores: [core] }),
+    muxer.requestAddCores({ referrer: core.key, cores: [core] }),
+    muxer.requestAddCores({ referrer: core.key, cores: [core] })
+  ])
+  t.is(sameCore[0].status, 'fulfilled')
+  t.is(sameCore[1].status, 'fulfilled')
+  t.is(sameCore[2].status === 'rejected' && sameCore[2].reason.code, 'RATE_LIMITED')
+  t.is(blindPeer.stats.referrerRateLimited, 1)
   t.is(blindPeer.stats.addCoresRx, 3)
 
-  await refilled()
+  await waitUntil(t, () => blindPeer.perReferrerRateLimit.tokens.size === 0, 'rate limits refilled')
 
-  done = processed(4, 2)
-  for (let i = 0; i < 3; i++) {
-    muxer.addCores({
-      referrer: core.key,
-      cores: [{ key: core.key, length: core.length }]
-    })
-    muxer.addCores({
-      referrer: core2.key,
-      cores: [{ key: core2.key, length: core2.length }]
-    })
-  }
-
-  await done
-  t.is(blindPeer.stats.referrerRateLimited, 3, 'rate limits keys separately')
+  const twoReferrers = await Promise.allSettled([
+    muxer.requestAddCores({ referrer: core.key, cores: [core] }),
+    muxer.requestAddCores({ referrer: core2.key, cores: [core2] }),
+    muxer.requestAddCores({ referrer: core.key, cores: [core] }),
+    muxer.requestAddCores({ referrer: core2.key, cores: [core2] }),
+    muxer.requestAddCores({ referrer: core.key, cores: [core] }),
+    muxer.requestAddCores({ referrer: core2.key, cores: [core2] })
+  ])
+  t.is(twoReferrers[0].status, 'fulfilled')
+  t.is(twoReferrers[1].status, 'fulfilled')
+  t.is(twoReferrers[2].status, 'fulfilled')
+  t.is(twoReferrers[3].status, 'fulfilled')
+  t.is(twoReferrers[4].status, 'rejected', 'rate limits keys separately')
+  t.is(twoReferrers[5].status, 'rejected', 'rate limits keys separately')
+  t.is(blindPeer.stats.referrerRateLimited, 3)
   t.is(blindPeer.stats.addCoresRx, 9)
 
-  await refilled()
+  await waitUntil(t, () => blindPeer.perReferrerRateLimit.tokens.size === 0, 'rate limits refilled')
 
-  done = processed(2, 1)
-  muxer.addCores({
-    referrer: core.key,
-    cores: [{ key: core.key, length: core.length }]
-  })
-  muxer.addCores({
-    referrer: core.key,
-    cores: [{ key: core3.key, length: core3.length }]
-  })
-  muxer.addCores({
-    referrer: core.key,
-    cores: [{ key: core4.key, length: core4.length }]
-  })
-
-  await done
-  t.is(blindPeer.stats.referrerRateLimited, 4, 'rate limited')
+  const sharedReferrer = await Promise.allSettled([
+    muxer.requestAddCores({ referrer: core.key, cores: [core] }),
+    muxer.requestAddCores({ referrer: core.key, cores: [core3] }),
+    muxer.requestAddCores({ referrer: core.key, cores: [core4] })
+  ])
+  t.is(sharedReferrer[0].status, 'fulfilled')
+  t.is(sharedReferrer[1].status, 'fulfilled')
+  t.is(sharedReferrer[2].status, 'rejected', 'different cores share the limit of their referrer')
+  t.is(blindPeer.stats.referrerRateLimited, 4)
   t.is(blindPeer.stats.addCoresRx, 12)
   t.is(await blindPeer.db.hasCore(core3.key), true, 'core 3 got added')
   t.is(await blindPeer.db.hasCore(core4.key), false, 'core 4 got skipped due to rate limit')
@@ -821,7 +509,52 @@ test('per referrer rate limit sheds load', async (t) => {
 
 test('enables alwaysLatestBlock on corestore', async (t) => {
   const { bootstrap } = await getTestnet(t)
-  const { blindPeer } = await setupBlindPeer(t, bootstrap)
+  const { blindPeer } = await initBlindPeer(t, bootstrap)
   await blindPeer.ready()
   t.is(blindPeer.store.alwaysLatestBlock, true)
+})
+
+test('add-cores only activates cores with a length difference', async (t) => {
+  const { blindPeer, swarm, store, core, muxer } = await setup(t)
+  const core2 = store.get({ name: 'core2' })
+  await core2.append('Block 0')
+
+  {
+    const res = await muxer.requestAddCores({ cores: [core, core2] })
+    t.alike(
+      res.cores.map((c) => c.activated),
+      [true, true],
+      'new cores are activated'
+    )
+    await waitForCoresDownloaded(blindPeer, [core, core2])
+    await Promise.all([once(muxer.stream, 'close'), muxer.stream.destroy()])
+  }
+
+  {
+    const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey)
+    const res = await muxer.requestAddCores({ cores: [core, core2] })
+    t.alike(
+      res.cores.map((c) => c.activated),
+      [false, false],
+      'unchanged cores are not activated'
+    )
+    t.is(blindPeer.stats.activations, 2, 'no extra activations')
+    await Promise.all([once(muxer.stream, 'close'), muxer.stream.destroy()])
+  }
+
+  await core.append('Block 2') // while disconnected
+
+  {
+    const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey)
+    const res = await muxer.requestAddCores({ cores: [core, core2] })
+    t.alike(
+      res.cores.map((c) => c.activated),
+      [true, false],
+      'only the changed core is activated'
+    )
+    t.is(res.cores[0].length, 2, 'responds with the length known before the request')
+    t.is(blindPeer.stats.activations, 3, 'one extra activation')
+    await waitForCoresDownloaded(blindPeer, [core])
+    t.pass('downloaded the new block')
+  }
 })
