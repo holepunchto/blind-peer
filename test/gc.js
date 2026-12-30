@@ -1,42 +1,32 @@
 const test = require('brittle')
-const { once } = require('events')
 const b4a = require('b4a')
 const Hyperswarm = require('hyperswarm')
 const {
-  setupCoreHolder,
-  getTestnet,
-  setupPeer,
-  setupMuxer,
-  createClient,
+  setup,
   waitForCoresDownloaded,
   runGc,
-  initBlindPeer,
+  setupMuxer,
   waitUntil,
   assertUntilIs
 } = require('./helpers')
 
 test('garbage collection when space limit reached', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-
   const enableGc = false // We trigger it manually, so we can test the accounting
-  const { blindPeer } = await initBlindPeer(t, bootstrap, { enableGc, maxBytes: 10_000 })
+  const { blindPeer, store, muxer } = await setup(t, {
+    blindPeerOpts: { enableGc, maxBytes: 10_000 }
+  })
 
   const nrCores = 10
   const nrBlocks = 200
   const cores = []
 
-  const { swarm, store } = await setupCoreHolder(t, bootstrap)
-  {
-    const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
-
-    for (let i = 0; i < nrCores; i++) {
-      const core = store.get({ name: `core-${i}` })
-      cores.push(core)
-      const blocks = []
-      for (let j = 0; j < nrBlocks; j++) blocks.push(`core-${i}-block-${j}`)
-      await core.append(blocks)
-      client.addCoreBackground(core)
-    }
+  for (let i = 0; i < nrCores; i++) {
+    const core = store.get({ name: `core-${i}` })
+    cores.push(core)
+    const blocks = []
+    for (let j = 0; j < nrBlocks; j++) blocks.push(`core-${i}-block-${j}`)
+    await core.append(blocks)
+    await muxer.requestAddCores({ cores: [core] })
   }
 
   await waitForCoresDownloaded(blindPeer, cores)
@@ -85,22 +75,20 @@ test('gc correctly counts cleared bytes for cores that were gced before', async 
     await core.append(blocks)
   }
 
-  const { bootstrap } = await getTestnet(t)
-  const { blindPeer } = await initBlindPeer(t, bootstrap, {
-    enableGc: false,
-    maxBytes: 15
+  const { blindPeer, store, muxer } = await setup(t, {
+    blindPeerOpts: {
+      enableGc: false,
+      maxBytes: 15
+    }
   })
-
-  const { swarm, store } = await setupPeer(t, bootstrap)
-  const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
 
   const coreA = store.get({ name: 'a' })
   const coreB = store.get({ name: 'b' })
   await appendBlocks(coreA, 10) // 10 bytes, priority 0 -> first gc candidate
   await appendBlocks(coreB, 10) // 10 bytes, priority 1 -> second gc candidate
 
-  await Promise.all([once(blindPeer, 'add-cores-done'), client.addCore(coreA, { priority: 0 })])
-  await Promise.all([once(blindPeer, 'add-cores-done'), client.addCore(coreB, { priority: 1 })])
+  await muxer.requestAddCores({ priority: 0, cores: [coreA] })
+  await muxer.requestAddCores({ priority: 1, cores: [coreB] })
 
   await waitForCoresDownloaded(blindPeer, [coreA, coreB])
 
@@ -170,26 +158,19 @@ test('gc correctly counts cleared bytes for cores that were gced before', async 
 })
 
 test('priority 2 add-cores redownloads blocks cleared by gc', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-
   const enableGc = false
-  const { blindPeer } = await initBlindPeer(t, bootstrap, { enableGc, maxBytes: 1 })
+  const { blindPeer, core, muxer } = await setup(t, { blindPeerOpts: { enableGc, maxBytes: 1 } })
 
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
   for (let i = 2; i < 10; i++) {
     await core.append(`Block ${i}`)
   }
 
-  const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey)
-  await Promise.all([
-    once(blindPeer, 'add-cores-done'),
-    muxer.addCores({
-      referrer: core.key,
-      priority: 0,
-      announce: false,
-      cores: [{ key: core.key, length: core.length }]
-    })
-  ])
+  await muxer.requestAddCores({
+    referrer: core.key,
+    priority: 0,
+    announce: false,
+    cores: [{ key: core.key, length: core.length }]
+  })
 
   await waitForCoresDownloaded(blindPeer, [core])
 
@@ -217,15 +198,12 @@ test('priority 2 add-cores redownloads blocks cleared by gc', async (t) => {
     await blindCore.close()
   }
 
-  await Promise.all([
-    once(blindPeer, 'add-cores-done'),
-    muxer.addCores({
-      referrer: core.key,
-      priority: 2,
-      announce: false,
-      cores: [{ key: core.key, length: core.length }]
-    })
-  ])
+  await muxer.requestAddCores({
+    referrer: core.key,
+    priority: 2,
+    announce: false,
+    cores: [{ key: core.key, length: core.length }]
+  })
 
   {
     const record = await blindPeer.db.getCoreRecord(core.key)
@@ -247,15 +225,12 @@ test('priority 2 add-cores redownloads blocks cleared by gc', async (t) => {
     await blindCore.close()
   }
 
-  await Promise.all([
-    once(blindPeer, 'add-cores-done'),
-    muxer.addCores({
-      referrer: core.key,
-      priority: 2,
-      announce: false,
-      cores: [{ key: core.key, length: core.length }]
-    })
-  ])
+  await muxer.requestAddCores({
+    referrer: core.key,
+    priority: 2,
+    announce: false,
+    cores: [{ key: core.key, length: core.length }]
+  })
   {
     const record = await blindPeer.db.getCoreRecord(core.key)
     t.is(record.priority, 2, 'sanity check')
@@ -264,17 +239,15 @@ test('priority 2 add-cores redownloads blocks cleared by gc', async (t) => {
 })
 
 test('priority 2 redownload of an inactive gcd core is counted in bytesAllocated and digest', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-
   const enableGc = false
-  const { blindPeer } = await initBlindPeer(t, bootstrap, { enableGc, maxBytes: 1 })
+  const { bootstrap, blindPeer, swarm, store, core, muxer } = await setup(t, {
+    blindPeerOpts: { enableGc, maxBytes: 1 }
+  })
 
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
   for (let i = 2; i < 10; i++) {
     await core.append(`Block ${i}`)
   }
 
-  const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey)
   await muxer.requestAddCores({
     referrer: core.key,
     priority: 0,
@@ -338,13 +311,10 @@ test('priority 2 redownload of an inactive gcd core is counted in bytesAllocated
 })
 
 test('gc stats', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-
   const enableGc = false // We trigger it manually, so we can test the accounting
-  const { blindPeer } = await initBlindPeer(t, bootstrap, { enableGc, maxBytes: 10 })
-
-  const { swarm, store } = await setupCoreHolder(t, bootstrap)
-  const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
+  const { blindPeer, store, muxer } = await setup(t, {
+    blindPeerOpts: { enableGc, maxBytes: 10 }
+  })
 
   const cores = []
   for (let i = 0; i < 3; i++) {
@@ -355,8 +325,8 @@ test('gc stats', async (t) => {
     await core.append(blocks)
   }
 
-  client.addCoreBackground(cores[1], { priority: 1 })
-  client.addCoreBackground(cores[0], { priority: 0 })
+  await muxer.requestAddCores({ priority: 1, cores: [cores[1]] })
+  await muxer.requestAddCores({ priority: 0, cores: [cores[0]] })
 
   await waitForCoresDownloaded(blindPeer, [cores[0], cores[1]])
 
@@ -388,7 +358,7 @@ test('gc stats', async (t) => {
   t.is(blindPeer.stats.gc.coresGcd, 2, 'coresGcd')
   t.is(blindPeer.stats.gc.firstTimeCoresGcd, 1, 'firstTimeCoresGcd')
 
-  client.addCoreBackground(cores[2], { priority: 2 })
+  await muxer.requestAddCores({ priority: 2, cores: [cores[2]] })
 
   await waitUntil(t, () => blindPeer.digest.bytesAllocated === 12, 'the blind peer added the core')
 
@@ -414,27 +384,22 @@ test('gc stats', async (t) => {
 })
 
 test('can gc core that is not currently active', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-
   const enableGc = false // We trigger it manually, so we can test the accounting
-  const { blindPeer } = await initBlindPeer(t, bootstrap, { enableGc, maxBytes: 10_000 })
+  const { blindPeer, swarm, store, muxer } = await setup(t, {
+    blindPeerOpts: { enableGc, maxBytes: 10_000 }
+  })
 
   const nrCores = 10
   const nrBlocks = 200
   const cores = []
 
-  const { swarm, store } = await setupCoreHolder(t, bootstrap)
-  {
-    const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
-
-    for (let i = 0; i < nrCores; i++) {
-      const core = store.get({ name: `core-${i}` })
-      cores.push(core)
-      const blocks = []
-      for (let j = 0; j < nrBlocks; j++) blocks.push(`core-${i}-block-${j}`)
-      await core.append(blocks)
-      client.addCoreBackground(core)
-    }
+  for (let i = 0; i < nrCores; i++) {
+    const core = store.get({ name: `core-${i}` })
+    cores.push(core)
+    const blocks = []
+    for (let j = 0; j < nrBlocks; j++) blocks.push(`core-${i}-block-${j}`)
+    await core.append(blocks)
+    await muxer.requestAddCores({ cores: [core] })
   }
 
   await waitForCoresDownloaded(blindPeer, cores)

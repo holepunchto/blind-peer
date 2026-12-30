@@ -7,15 +7,15 @@ async function runTests() {
 
   test.pause()
 
-  await test.load(import.meta.resolve('./autobase.js'))
-  await test.load(import.meta.resolve('./autobee.js'))
-  await test.load(import.meta.resolve('./client.js'))
   await test.load(import.meta.resolve('./core.js'))
   await test.load(import.meta.resolve('./gc.js'))
   await test.load(import.meta.resolve('./metrics.js'))
   await test.load(import.meta.resolve('./muxer-request.js'))
   await test.load(import.meta.resolve('./notifications.js'))
+  await test.load(import.meta.resolve('./router.js'))
   await test.load(import.meta.resolve('./trusted-peers.js'))
+  await test.load(import.meta.resolve('./v2.js'))
+  await test.load(import.meta.resolve('./wakeup.js'))
 
   test.resume()
 }

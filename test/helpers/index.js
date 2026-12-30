@@ -3,13 +3,9 @@ const HyperDHT = require('hyperdht')
 const Corestore = require('corestore')
 const tmpDir = require('test-tmp')
 const { once } = require('events')
-const b4a = require('b4a')
 const crypto = require('hypercore-crypto')
-const Client = require('blind-peering')
 const BlindPeerMuxer = require('blind-peer-muxer')
 const Hyperswarm = require('hyperswarm')
-const Autobase = require('autobase')
-const Autobee = require('autobee')
 const ProtomuxRPC = require('protomux-rpc')
 const ProtomuxRPCRouter = require('protomux-rpc-router')
 const BlindPeerRouter = require('blind-peer-router')
@@ -19,8 +15,6 @@ const BlindPeer = require('../..')
 
 const DEBUG = false
 let clientCounter = 0 // For clean teardown order
-
-const clientOpts = { batchIdleWait: 250, batchMaxWait: 1000 }
 
 async function getTestnet(t) {
   const testnet = await setupTestnet()
@@ -45,158 +39,26 @@ async function setupCoreHolder(t, bootstrap, { active } = {}) {
   return { swarm, store, core }
 }
 
-function createClient(t, dht, store, opts) {
-  const client = new Client(dht, store, opts)
-  t.teardown(async () => await client.close())
-  return client
-}
-
-async function loadAutobase(
-  t,
-  store,
-  autobaseBootstrap = null,
-  { addIndexers = true, namespace = 'base', autobaseOpts = {} } = {}
-) {
-  const open = (store) => {
-    return store.get('view', { valueEncoding: 'json' })
-  }
-
-  const apply = async (batch, view, base) => {
-    for (const { value } of batch) {
-      if (value.add) {
-        const key = b4a.from(value.add, 'hex')
-        await base.addWriter(key, { indexer: addIndexers })
-        continue
-      }
-
-      if (view) await view.append(value)
-    }
-  }
-
-  const base = new Autobase(store.namespace(namespace), autobaseBootstrap, {
-    open,
-    apply,
-    valueEncoding: 'json',
-    ackInterval: 10,
-    ackThreshold: 0,
-    ...autobaseOpts
-  })
-  await base.ready()
-  t.teardown(
-    async () => {
-      if (!base.closing) await base.update()
-      await base.close()
-    },
-    { order: -1 }
-  )
-  return { base }
-}
-
-async function loadAutobee(t, store, key = null) {
-  async function apply(nodes, view, host) {
-    for (const node of nodes) {
-      const op = JSON.parse(node.value)
-
-      if (op.addWriter) host.addWriter(op.addWriter)
-      if (op.removeWriter) host.removeWriter(op.removeWriter)
-
-      const w = view.write()
-      w.tryPut(Buffer.from('latest'), node.value)
-      await w.flush()
-    }
-  }
-
-  const bee = new Autobee(store.namespace('autobee'), key, {
-    isTrusted: (key) => true,
-    mostRecentTrusted: () => ({ key: bee.local.key, length: bee.local.length }),
-    apply
-  })
-  t.teardown(async () => await bee.close())
-  await bee.ready()
-
-  return { bee }
-}
-
-async function setupBlindPeer(
-  t,
-  bootstrap,
-  {
-    storage,
-    maxBytes,
-    enableGc,
-    trustedPubKeys,
-    routerKey,
-    routerPoolOpts,
-    replicationLagThreshold,
-    topK,
-    activeCorestore,
-    pushGatewayKeys,
-    pushGatewayPoolOpts,
-    notificationTimeout,
-    notificationErrorSnapshotDelay,
-    retryRecordLookupTimeout,
-    perReferrerRateLimitParams,
-    metricsOpts
-  } = {}
-) {
+async function initBlindPeer(t, bootstrap, { storage, ...opts } = {}) {
   if (!storage) storage = await tmpDir(t)
 
-  const adminRouter = new ProtomuxRPCRouter()
-  const peer = new BlindPeer(storage, {
+  const blindPeer = new BlindPeer(storage, {
     bootstrap,
-    maxBytes,
-    enableGc,
-    trustedPubKeys,
-    routerKey,
-    routerPoolOpts,
-    pushGatewayKeys,
-    pushGatewayPoolOpts,
     wakeupGcTickTime: 100,
-    replicationLagThreshold,
-    topK,
-    adminRouter,
-    activeCorestore,
-    notificationTimeout,
-    notificationErrorSnapshotDelay,
-    retryRecordLookupTimeout,
-    perReferrerRateLimitParams,
-    metricsOpts
+    adminRouter: new ProtomuxRPCRouter(),
+    ...opts
   })
+  t.teardown(() => blindPeer.close(), { order: clientCounter++ })
 
-  const order = clientCounter++
-  t.teardown(
-    async () => {
-      await peer.close()
-    },
-    { order }
-  )
-
-  await peer.listen()
+  await blindPeer.listen()
+  await blindPeer.swarm.flush()
   if (DEBUG) {
-    peer.swarm.on('connection', () => {
+    blindPeer.swarm.on('connection', () => {
       console.log('Blind peer connection opened')
     })
   }
 
-  return { blindPeer: peer, storage }
-}
-
-async function initBlindPeer(t, bootstrap, opts) {
-  const result = await setupBlindPeer(t, bootstrap, opts)
-  await result.blindPeer.listen()
-  await result.blindPeer.swarm.flush()
-  return result
-}
-
-async function setupBlindPeers(t, bootstrap, amount) {
-  const blindPeers = []
-
-  for (let i = 0; i < amount; i++) {
-    const { blindPeer } = await initBlindPeer(t, bootstrap)
-    blindPeers.push(blindPeer)
-  }
-
-  return blindPeers
+  return { blindPeer, storage }
 }
 
 async function getBlindPeerStoredLength(blindPeer, key) {
@@ -310,11 +172,18 @@ async function setupPeer(t, bootstrap, { active } = {}) {
   return { swarm, store }
 }
 
-async function setupMuxer(t, swarm, store, publicKey, { replicate = true } = {}) {
+async function setupMuxer(
+  t,
+  swarm,
+  store,
+  publicKey,
+  { replicate = true, handshake, wakeup = null } = {}
+) {
   const stream = swarm.dht.connect(publicKey)
   if (replicate) store.replicate(stream)
+  if (wakeup) wakeup.addStream(stream)
 
-  const muxer = new BlindPeerMuxer(stream)
+  const muxer = new BlindPeerMuxer(stream, { handshake })
   const order = clientCounter++
   t.teardown(
     () => {
@@ -327,58 +196,6 @@ async function setupMuxer(t, swarm, store, publicKey, { replicate = true } = {})
   await muxer.channel.fullyOpened()
 
   return muxer
-}
-
-async function setupAutobaseHolder(t, bootstrap, autobaseBootstrap = null, autobaseOpts = {}) {
-  const { swarm, store } = await setupPeer(t, bootstrap)
-  const { wakeup, base } = await loadAutobase(t, store, autobaseBootstrap, { autobaseOpts })
-  swarm.join(base.discoveryKey)
-
-  return { swarm, store, base, wakeup }
-}
-
-async function setupAutobeeHolder(t, bootstrap, key = null) {
-  const { swarm, store } = await setupPeer(t, bootstrap)
-  const { bee } = await loadAutobee(t, store, key)
-  swarm.join(bee.discoveryKey)
-
-  return { swarm, store, bee }
-}
-
-let writerI
-
-async function getWakeupPeer(t, bootstrap, indexer, blindPeer) {
-  const { store, swarm } = await setupPeer(t, bootstrap)
-
-  const { base } = await loadAutobase(t, store, indexer.local.key, { addIndexers: false })
-  swarm.join(base.discoveryKey)
-  await Promise.all([
-    indexer.append({ add: b4a.toString(base.local.key, 'hex') }),
-    once(base, 'writable')
-  ])
-
-  const nr = writerI++
-  await Promise.all([once(indexer, 'writer'), base.append(`Message from writer ${nr}`)])
-  const client = createClient(t, swarm.dht, store, {
-    ...clientOpts,
-    wakeup: base.wakeupProtocol,
-    keys: [blindPeer.publicKey]
-  })
-
-  return { client, base, store, swarm, wakeup: base.wakeupProtocol }
-}
-
-function waitForEvents(emitter, name, times) {
-  return new Promise((resolve) => {
-    const events = []
-    const onevent = (...args) => {
-      events.push(args)
-      if (events.length < times) return
-      emitter.off(name, onevent)
-      resolve(events)
-    }
-    emitter.on(name, onevent)
-  })
 }
 
 function sleep(delay = 1000) {
@@ -398,12 +215,6 @@ async function waitUntil(t, condition, message, { timeout = 10_000 } = {}) {
   if (await poll(condition, timeout)) return true
   t.fail(`timed out waiting until ${message}`)
   return false
-}
-
-async function assertUntilOk(t, condition, message, { timeout = 10_000 } = {}) {
-  const ok = await poll(condition, timeout)
-  t.ok(ok, message)
-  return ok
 }
 
 async function assertUntilIs(t, actual, expected, message, { timeout = 10_000 } = {}) {
@@ -438,15 +249,30 @@ async function waitForCoresDownloaded(blindPeer, cores) {
   await blindPeer.flush()
 }
 
+// A blind peer, and a peer holding a core (not added yet) with a muxer connected to the blind peer
+async function setup(
+  t,
+  { bootstrap = null, blindPeerOpts = {}, peerOpts = {}, muxerOpts = {}, trusted = false } = {}
+) {
+  bootstrap ??= (await getTestnet(t)).bootstrap
+
+  const { swarm, store, core } = await setupCoreHolder(t, bootstrap, peerOpts)
+
+  if (trusted) {
+    blindPeerOpts = { ...blindPeerOpts, trustedPubKeys: [swarm.dht.defaultKeyPair.publicKey] }
+  }
+  const { blindPeer, storage } = await initBlindPeer(t, bootstrap, blindPeerOpts)
+
+  const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey, muxerOpts)
+
+  return { bootstrap, blindPeer, storage, swarm, store, core, muxer }
+}
+
 module.exports = {
+  setup,
   DEBUG,
-  clientOpts,
   setupCoreHolder,
-  loadAutobase,
-  loadAutobee,
-  setupBlindPeer,
   initBlindPeer,
-  setupBlindPeers,
   getBlindPeerStoredLength,
   waitUntilStoredOn,
   waitForCoresDownloaded,
@@ -457,13 +283,7 @@ module.exports = {
   setupRouter,
   setupPeer,
   setupMuxer,
-  setupAutobaseHolder,
-  setupAutobeeHolder,
-  getWakeupPeer,
   sleep,
-  waitForEvents,
   waitUntil,
-  assertUntilOk,
-  assertUntilIs,
-  createClient
+  assertUntilIs
 }

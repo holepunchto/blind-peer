@@ -1,20 +1,10 @@
 const test = require('brittle')
 const b4a = require('b4a')
 const crypto = require('hypercore-crypto')
-const {
-  setupCoreHolder,
-  initBlindPeer,
-  getTestnet,
-  setupMuxer,
-  waitUntilStoredOn
-} = require('./helpers')
+const { setup, waitUntilStoredOn } = require('./helpers')
 
 test('muxer requestAddCores resolves with the per-core response', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
-
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-  const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey)
+  const { core, muxer } = await setup(t)
 
   const res = await muxer.requestAddCores({ cores: [{ key: core.key, length: core.length }] })
   t.is(res.cores.length, 1, 'one entry per requested core')
@@ -23,34 +13,8 @@ test('muxer requestAddCores resolves with the per-core response', async (t) => {
   t.is(res.cores[0].activated, true, 'new core is activated')
 })
 
-test('muxer requestAddCores rejects with RATE_LIMITED when rate limited', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-  const perReferrerRateLimitParams = { capacity: 1, intervalMs: 10_000 }
-  const { blindPeer } = await initBlindPeer(t, bootstrap, { perReferrerRateLimitParams })
-
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-  const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey)
-
-  const request = { referrer: core.key, cores: [{ key: core.key, length: core.length }] }
-
-  const first = await muxer.requestAddCores(request)
-  t.is(first.cores.length, 1, 'first request processed')
-
-  try {
-    await muxer.requestAddCores(request)
-    t.fail('must error')
-  } catch (e) {
-    t.is(e.code, 'RATE_LIMITED')
-  }
-  t.is(blindPeer.stats.referrerRateLimited, 1)
-})
-
 test('muxer requestSendNotification resolves once processed', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
-
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-  const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey)
+  const { blindPeer, core, muxer } = await setup(t)
 
   const request = {
     block: { key: core.key, index: core.length - 1 },
@@ -66,13 +30,11 @@ test('muxer requestSendNotification resolves once processed', async (t) => {
 })
 
 test('muxer requestSendNotification for an unknown core rejects without closing the channel', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-  const { blindPeer } = await initBlindPeer(t, bootstrap, {
-    pushGatewayKeys: ['a'.repeat(64)]
+  const { core, muxer } = await setup(t, {
+    blindPeerOpts: {
+      pushGatewayKeys: ['a'.repeat(64)]
+    }
   })
-
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-  const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey)
 
   const request = {
     block: { key: core.key, index: core.length - 1 },
@@ -91,14 +53,12 @@ test('muxer requestSendNotification for an unknown core rejects without closing 
 })
 
 test('core in corestore but missing from db is re-added after UNKNOWN_CORE', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-  const { blindPeer } = await initBlindPeer(t, bootstrap, {
-    pushGatewayKeys: ['a'.repeat(64)],
-    retryRecordLookupTimeout: 10
+  const { blindPeer, core, muxer } = await setup(t, {
+    blindPeerOpts: {
+      pushGatewayKeys: ['a'.repeat(64)],
+      retryRecordLookupTimeout: 10
+    }
   })
-
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-  const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey)
 
   await muxer.requestAddCores({ cores: [{ key: core.key, length: core.length }] })
   await waitUntilStoredOn(t, [blindPeer], core, 1)

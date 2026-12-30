@@ -7,17 +7,15 @@ const crypto = require('hypercore-crypto')
 const { AdminQueryTopKEncoding } = require('blind-peer-encodings')
 const TopKWindow = require('../lib/top-k.js')
 const {
+  setup,
   setupCoreHolder,
-  setupBlindPeer,
   initBlindPeer,
+  waitForCoresDownloaded,
+  runGc,
   setupAdminClient,
   getTestnet,
   setupPeer,
   setupMuxer,
-  createClient,
-  waitForCoresDownloaded,
-  waitForEvents,
-  runGc,
   assertUntilIs
 } = require('./helpers')
 
@@ -26,7 +24,7 @@ test('Prometheus metrics', async (t) => {
   const { bootstrap } = await getTestnet(t)
 
   const enableGc = false // We trigger it manually, so we can test the accounting
-  const { blindPeer } = await setupBlindPeer(t, bootstrap, { enableGc, maxBytes: 10_000 })
+  const { blindPeer } = await initBlindPeer(t, bootstrap, { enableGc, maxBytes: 10_000 })
   blindPeer.registerMetrics(promClient)
   t.teardown(() => {
     promClient.register.clear()
@@ -93,16 +91,13 @@ test('Prometheus metrics', async (t) => {
     t.ok(metrics.includes('blind_peer_unknown_cores_readded 0'), 'blind_peer_unknown_cores_readded')
   }
 
-  await blindPeer.listen()
-  await blindPeer.swarm.flush()
-
   const nrCores = 10
   const nrBlocks = 200
   const cores = []
 
   const { swarm, store } = await setupCoreHolder(t, bootstrap)
   {
-    const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
+    const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey)
 
     for (let i = 0; i < nrCores; i++) {
       const core = store.get({ name: `core-${i}` })
@@ -110,7 +105,7 @@ test('Prometheus metrics', async (t) => {
       const blocks = []
       for (let j = 0; j < nrBlocks; j++) blocks.push(`core-${i}-block-${j}`)
       await core.append(blocks)
-      client.addCoreBackground(core)
+      await muxer.requestAddCores({ cores: [core] })
     }
   }
 
@@ -165,9 +160,7 @@ test('Prometheus metrics', async (t) => {
 })
 
 test('push notification metrics include client pool stats when configured', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-
-  const { blindPeer } = await setupBlindPeer(t, bootstrap, { pushGatewayKeys: ['a'.repeat(64)] })
+  const { blindPeer } = await setup(t, { blindPeerOpts: { pushGatewayKeys: ['a'.repeat(64)] } })
   blindPeer.registerMetrics(promClient)
   t.teardown(() => {
     promClient.register.clear()
@@ -184,9 +177,10 @@ test('push notification metrics include client pool stats when configured', asyn
 })
 
 test('Prometheus metrics include client labels when metricsOpts is set', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-  const { blindPeer } = await initBlindPeer(t, bootstrap, {
-    metricsOpts: { allowedClientNames: ['app1', 'app2'], maxUniqueClientVersions: 2 }
+  const { bootstrap, blindPeer } = await setup(t, {
+    blindPeerOpts: {
+      metricsOpts: { allowedClientNames: ['app1', 'app2'], maxUniqueClientVersions: 2 }
+    }
   })
   blindPeer.registerMetrics(promClient)
   t.teardown(() => {
@@ -201,28 +195,25 @@ test('Prometheus metrics include client labels when metricsOpts is set', async (
     )
   }
 
-  const clientOpts = [
-    { client: { name: 'app1', version: '3.2.1' } },
-    { client: { name: 'app1', version: '3.2.7' } }, // same minor as the first
-    { client: { name: 'app1', version: '3.3.0' } },
-    { client: { name: 'app1', version: '3.4.0' } }, // over the version cap
-    { client: { name: 'app1', version: 'abc' } }, // invalid semver
-    { client: { name: 'app1' } }, // null version
-    { client: { name: 'app2', version: '1.0.0' } }, // app2 has its own version set
-    { client: { name: 'app2', version: '1.1.0' } },
-    { client: { name: 'app2', version: '1.2.0' } }, // over the version cap
-    { client: { name: 'nope', version: '1.0.0' } }, // not an allowed name
-    {}, // null name and version
-    { client: { name: 'app1', version: '3.2.1' }, skipConnectionMetadata: true } // no metadata
+  const handshakes = [
+    { clientName: 'app1', clientVersion: '3.2.1' },
+    { clientName: 'app1', clientVersion: '3.2.7' }, // same minor as the first
+    { clientName: 'app1', clientVersion: '3.3.0' },
+    { clientName: 'app1', clientVersion: '3.4.0' }, // over the version cap
+    { clientName: 'app1', clientVersion: 'abc' }, // invalid semver
+    { clientName: 'app1' }, // null version
+    { clientName: 'app2', clientVersion: '1.0.0' }, // app2 has its own version set
+    { clientName: 'app2', clientVersion: '1.1.0' },
+    { clientName: 'app2', clientVersion: '1.2.0' }, // over the version cap
+    { clientName: 'nope', clientVersion: '1.0.0' }, // not an allowed name
+    { blindPeeringVersion: '3.0.0' }, // null name and version
+    {} // no metadata
   ]
 
-  for (const opts of clientOpts) {
+  for (const handshake of handshakes) {
     const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-    const blindPeering = createClient(t, swarm.dht, store, {
-      keys: [blindPeer.publicKey],
-      ...opts
-    })
-    await Promise.all([once(blindPeer, 'add-cores-done'), blindPeering.addCore(core)])
+    const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey, { handshake })
+    await muxer.requestAddCores({ cores: [core] })
   }
 
   const metrics = await promClient.register.metrics()
@@ -345,9 +336,8 @@ test('TopKWindow emits spike events during rotation only for entries that stay i
 })
 
 test('Prometheus top-k metrics reflect add-cores traffic', async (t) => {
-  const { bootstrap } = await getTestnet(t)
   const topK = { bucketCount: 100, bucketTime: 100, k: 5 }
-  const { blindPeer } = await initBlindPeer(t, bootstrap, { topK })
+  const { bootstrap, blindPeer } = await setup(t, { blindPeerOpts: { topK } })
   blindPeer.registerMetrics(promClient)
   t.teardown(() => {
     promClient.register.clear()
@@ -366,8 +356,6 @@ test('Prometheus top-k metrics reflect add-cores traffic', async (t) => {
     const core = store.get({ name: `top-k-core-${i}` })
     await core.ready()
 
-    // `blind-peering` dedups repeated addCore calls per blind peer, so use
-    // the raw muxer here to exercise repeated add-cores traffic.
     const muxer = await setupMuxer(t, swarm, store, blindPeer.publicKey)
     muxers.push({ muxer, core })
   }
@@ -380,21 +368,21 @@ test('Prometheus top-k metrics reflect add-cores traffic', async (t) => {
     once(blindPeer.topKByIp, 'rotated')
   ])
 
-  const received = waitForEvents(blindPeer, 'add-cores-received', totalRequests)
-
+  const requests = []
   for (let i = 0; i < nrPeers; i++) {
     for (let j = 0; j <= i; j++) {
       const { muxer, core } = muxers[i]
-      muxer.addCores({
-        referrer: core.key,
-        priority: 0,
-        announce: false,
-        cores: [{ key: core.key, length: core.length }]
-      })
+      requests.push(
+        muxer.requestAddCores({
+          referrer: core.key,
+          priority: 0,
+          announce: false,
+          cores: [{ key: core.key, length: core.length }]
+        })
+      )
     }
   }
-  // wait to ensure all addCores request received
-  await received
+  await Promise.all(requests)
   await Promise.all([
     once(blindPeer.topKByPeer, 'rotated'),
     once(blindPeer.topKByReferrer, 'rotated'),
@@ -419,29 +407,24 @@ test('Prometheus top-k metrics reflect add-cores traffic', async (t) => {
 })
 
 test('trusted peers can query top-k over admin RPC', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
   const adminKeyPair = crypto.keyPair()
+
+  const { bootstrap, blindPeer, store, core, muxer } = await setup(t, {
+    blindPeerOpts: {
+      topK: {
+        bucketCount: 200,
+        bucketTime: 50,
+        k: 5
+      },
+      trustedPubKeys: [adminKeyPair.publicKey]
+    }
+  })
+
   const referrer = store.get({ name: 'referrer' })
   await referrer.ready()
   await referrer.append('referrer block')
 
-  const { blindPeer } = await initBlindPeer(t, bootstrap, {
-    topK: {
-      bucketCount: 200,
-      bucketTime: 50,
-      k: 5
-    },
-    trustedPubKeys: [adminKeyPair.publicKey]
-  })
-
-  const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
-
-  await Promise.all([
-    once(blindPeer, 'add-cores-done'),
-    client.addCore(core, { referrer: referrer.key })
-  ])
+  await muxer.requestAddCores({ referrer: referrer.key, cores: [core] })
   await Promise.all([
     once(blindPeer.topKByPeer, 'rotated'),
     once(blindPeer.topKByReferrer, 'rotated'),
@@ -461,11 +444,10 @@ test('trusted peers can query top-k over admin RPC', async (t) => {
 })
 
 test('untrusted peers cannot query top-k over admin RPC', async (t) => {
-  const { bootstrap } = await getTestnet(t)
   const nonAdminKeyPair = crypto.keyPair()
 
-  const { blindPeer } = await initBlindPeer(t, bootstrap, {
-    trustedPubKeys: [IdEnc.decode('a'.repeat(64))]
+  const { bootstrap, blindPeer } = await setup(t, {
+    blindPeerOpts: { trustedPubKeys: [IdEnc.decode('a'.repeat(64))] }
   })
 
   const adminClient = await setupAdminClient(t, {
@@ -487,20 +469,16 @@ test('untrusted peers cannot query top-k over admin RPC', async (t) => {
 })
 
 test('wakeup metrics', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-  const { core, swarm, store } = await setupCoreHolder(t, bootstrap)
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
+  const wakeup = new Wakeup()
+  t.teardown(() => wakeup.destroy())
+
+  const { blindPeer, store, core, muxer } = await setup(t, { muxerOpts: { wakeup } })
   blindPeer.registerMetrics(promClient)
   t.teardown(() => {
     promClient.register.clear()
   })
 
-  const wakeup = new Wakeup()
-  t.teardown(() => wakeup.destroy())
-
-  const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey], wakeup })
-
-  await Promise.all([once(blindPeer, 'add-cores-done'), client.addCore(core)])
+  await muxer.requestAddCores({ cores: [core] })
   t.is(blindPeer.stats.wakeups, 0, 'no wakeup without referrer')
 
   const core2 = store.get({ name: 'core2' })
@@ -509,10 +487,7 @@ test('wakeup metrics', async (t) => {
   wakeup.session(core2.key)
   await assertUntilIs(t, () => blindPeer.stats.wakeups, 1, 'direct wakeup')
 
-  await Promise.all([
-    once(blindPeer, 'add-cores-done'),
-    client.addCore(core2, { referrer: core2.key })
-  ])
+  await muxer.requestAddCores({ referrer: core2.key, cores: [core2] })
 
   const metrics = await promClient.register.metrics()
   t.is(blindPeer.stats.wakeups, 2, 'referrer triggered add-cores wakeup')
@@ -527,23 +502,19 @@ test('wakeup metrics', async (t) => {
 })
 
 test('bytes received metrics are tracked by core priority', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
+  const { blindPeer, store, muxer } = await setup(t)
   blindPeer.registerMetrics(promClient)
   t.teardown(() => {
     promClient.register.clear()
   })
-
-  const { swarm, store } = await setupCoreHolder(t, bootstrap)
-  const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
 
   const core0 = store.get({ name: 'prio-0-core' })
   await core0.append(['a', 'bb', 'ccc'])
   const core1 = store.get({ name: 'prio-1-core' })
   await core1.append(['dddd', 'eeeee'])
 
-  client.addCoreBackground(core0, { priority: 0 })
-  client.addCoreBackground(core1, { priority: 1 })
+  await muxer.requestAddCores({ priority: 0, cores: [core0] })
+  await muxer.requestAddCores({ priority: 1, cores: [core1] })
   await waitForCoresDownloaded(blindPeer, [core0, core1])
 
   const metrics = await promClient.register.metrics()
@@ -575,19 +546,15 @@ test('bytes received metrics are tracked by core priority', async (t) => {
 })
 
 test('bytes transmitted metrics are tracked by core priority', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
+  const { bootstrap, blindPeer, store, muxer } = await setup(t)
   blindPeer.registerMetrics(promClient)
   t.teardown(() => {
     promClient.register.clear()
   })
 
-  const { swarm, store } = await setupCoreHolder(t, bootstrap)
-  const client = createClient(t, swarm.dht, store, { keys: [blindPeer.publicKey] })
-
   const core = store.get({ name: 'prio-1-core' })
   await core.append(['dddd', 'eeeee', 'ffffff'])
-  client.addCoreBackground(core, { priority: 1 })
+  await muxer.requestAddCores({ priority: 1, cores: [core] })
   await waitForCoresDownloaded(blindPeer, [core])
 
   const { swarm: readerSwarm, store: readerStore } = await setupPeer(t, bootstrap)
