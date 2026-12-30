@@ -27,31 +27,31 @@ import BlindPeering from 'blind-peering'
 import Hyperswarm from 'hyperswarm'
 import Corestore from 'corestore'
 import Wakeup from 'protomux-wakeup'
+import IdEnc from 'hypercore-id-encoding'
 
 const store = new Corestore(Pear.config.storage)
 const swarm = new Hyperswarm()
 const wakeup = new Wakeup()
 
-const DEFAULT_BLIND_PEER_KEYS = ['es4n7ty45odd1udfqyi9xz58mrbheuhdnxgdufsn9gz6e5uhsqco'] // replace with your own key
-const blind = new BlindPeering(swarm, store, { wakeup, keys: DEFAULT_BLIND_PEER_KEYS })
+const blindPeers = [IdEnc.decode('es4n7ty45odd1udfqyi9xz58mrbheuhdnxgdufsn9gz6e5uhsqco')] // replace with your own key
+const blind = new BlindPeering(swarm.dht, store, { wakeup })
 
 // Add your autobase
-blind.addAutobaseBackground(autobase1)
+blind.addAutobaseBackground(autobase1, blindPeers)
 
 // Add another core
-blind.addCoreBackground(core1, { target: autobase1.wakeupCapability.key })
+blind.addCoreBackground(core1, blindPeers, { referrer: autobase1.wakeupCapability.key })
 ```
-
-Related services:
-
-https://github.com/holepunchto/autobase-discovery
-
-https://github.com/HDegroote/dht-prometheus
 
 ## Programmatic Usage
 
 ```js
-const BlindPeer = require('blind-peer')
+import BlindPeer from 'blind-peer'
+
+const blindPeer = new BlindPeer('./blind-peer-storage')
+await blindPeer.listen()
+
+console.log(blindPeer.publicKey.toString('hex')) // pass this key to blind-peering
 ```
 
 ## License
